@@ -1,103 +1,86 @@
 package mysqlstarterfx
 
 import (
-	"fmt"
 	"testing"
-	"time"
 
+	gocfgmodulefx "github.com/kordar/gocfg-load-module/fx/v2"
+	"go.uber.org/fx"
 	"gorm.io/gorm"
 )
 
-func TestMysqlModule_Load_Multi(t *testing.T) {
+func TestModule_ProvideDB(t *testing.T) {
 	t.Parallel()
 
-	prefix := fmt.Sprintf("test_%d_", time.Now().UnixNano())
-	created := map[string]*gorm.DB{}
+	t.Run("init db with DSN", func(t *testing.T) {
+		t.Skip("requires real mysql")
+		db, err := provideDB(DbConfig{ID: "test_dsn", DSN: "root:root@tcp(127.0.0.1:3306)/test?charset=utf8mb4"})
+		if err != nil {
+			t.Fatalf("provideDB failed: %v", err)
+		}
+		if db == nil {
+			t.Fatal("db should not be nil")
+		}
+	})
+}
 
-	m := NewMysqlModule("gorm", func(moduleName string, itemID string, item map[string]any) (*gorm.DB, error) {
-		_ = moduleName
-		_ = item
-		db := &gorm.DB{}
-		created[itemID] = db
-		return db, nil
-	}, "")
+func TestModuleConfig(t *testing.T) {
+	t.Parallel()
 
-	m.Load(map[string]any{
-		prefix + "a": map[string]any{"dsn": "a"},
-		prefix + "b": map[string]any{"dsn": "b"},
+	cfg := ModuleConfig{
+		DBs:      []DbConfig{},
+		LogLevel: "info",
+	}
+	if len(cfg.DBs) != 0 {
+		t.Fatal("expected empty DBs")
+	}
+}
+
+func TestBuildModuleConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg := buildModuleConfig(map[string]any{
+		"log_level": "info",
+		"sys": map[string]any{
+			"dsn": "root:root@tcp(127.0.0.1:3306)/sys",
+		},
+		"biz": map[string]string{
+			"dsn": "root:root@tcp(127.0.0.1:3306)/biz",
+		},
 	})
 
-	if Get(prefix+"a") != created[prefix+"a"] {
-		t.Fatalf("db mismatch: a")
+	if cfg.LogLevel != "info" {
+		t.Fatalf("unexpected log level: %s", cfg.LogLevel)
 	}
-	if Get(prefix+"b") != created[prefix+"b"] {
-		t.Fatalf("db mismatch: b")
+	if len(cfg.DBs) != 2 {
+		t.Fatalf("unexpected db count: %d", len(cfg.DBs))
 	}
 }
 
-func TestMysqlModule_Load_SingleByID(t *testing.T) {
+func TestStarterModule_Load(t *testing.T) {
 	t.Parallel()
 
-	id := fmt.Sprintf("test_%d_solo", time.Now().UnixNano())
-	var got *gorm.DB
-
-	m := NewMysqlModule("gorm", func(moduleName string, itemID string, item map[string]any) (*gorm.DB, error) {
-		_ = moduleName
-		_ = item
-		if itemID != id {
-			t.Fatalf("unexpected id: %s", itemID)
-		}
-		got = &gorm.DB{}
-		return got, nil
-	}, "")
-
-	m.Load(map[string]any{"id": id, "dsn": "x"})
-
-	if Get(id) != got {
-		t.Fatalf("db mismatch: solo")
+	var starter gocfgmodulefx.GoCfgModule = StarterModule("mysql")
+	options := starter.Load(map[string]any{
+		"sys": map[string]any{
+			"dsn": "dsn",
+		},
+	})
+	if starter.Name() != "mysql" {
+		t.Fatalf("unexpected name: %s", starter.Name())
+	}
+	if len(options) != 1 {
+		t.Fatalf("unexpected options count: %d", len(options))
+	}
+	if options[0] == nil {
+		t.Fatal("option should not be nil")
 	}
 }
 
-func TestMysqlModule_Load_VoidLoader_Provides(t *testing.T) {
+func TestStarterModule_ImplementsGoCfgModule(t *testing.T) {
 	t.Parallel()
 
-	id := fmt.Sprintf("test_%d_void", time.Now().UnixNano())
-	want := &gorm.DB{}
-
-	m := NewMysqlModule("gorm", func(moduleName string, itemID string, item map[string]any) {
-		_ = moduleName
-		_ = item
-		if itemID != id {
-			t.Fatalf("unexpected id: %s", itemID)
-		}
-		Provide(itemID, want)
-	}, "")
-
-	m.Load(map[string]any{"id": id, "dsn": "x"})
-
-	if Get(id) != want {
-		t.Fatalf("db mismatch: void")
-	}
+	var _ gocfgmodulefx.GoCfgModule = StarterModule("mysql")
+	var _ fx.Option = Module(ModuleConfig{})
 }
 
-func TestMysqlModule_Load_NoErrorReturnLoader(t *testing.T) {
-	t.Parallel()
-
-	id := fmt.Sprintf("test_%d_noerr", time.Now().UnixNano())
-	want := &gorm.DB{}
-
-	m := NewMysqlModule("gorm", func(moduleName string, itemID string, item map[string]any) *gorm.DB {
-		_ = moduleName
-		_ = item
-		if itemID != id {
-			t.Fatalf("unexpected id: %s", itemID)
-		}
-		return want
-	}, "")
-
-	m.Load(map[string]any{"id": id, "dsn": "x"})
-
-	if Get(id) != want {
-		t.Fatalf("db mismatch: noerr")
-	}
-}
+var _ *gorm.DB = nil // ensure gorm import is used

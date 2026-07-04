@@ -4,183 +4,155 @@ import (
 	"fmt"
 	"log/slog"
 
+	gocfgmodulefx "github.com/kordar/gocfg-load-module/fx/v2"
 	goframeworkgormmysql "github.com/kordar/goframework-gorm-mysql"
+	"github.com/spf13/cast"
+	"go.uber.org/fx"
 	"gorm.io/gorm"
 )
 
-type DbLoaderR func(moduleName string, itemID string, item map[string]any) (*gorm.DB, error)
-type DbLoader func(moduleName string, itemID string, item map[string]any)
-
-type MysqlModule struct {
-	name     string
-	load     any
-	logLevel string
+// DbConfig 单个数据库实例配置
+type DbConfig struct {
+	ID     string
+	DSN    string
+	source map[string]string
 }
 
-func NewMysqlModule(name string, load any, logLevel string) *MysqlModule {
-	return &MysqlModule{name: name, load: load, logLevel: logLevel}
+// ModuleConfig mysql 模块配置
+type ModuleConfig struct {
+	DBs      []DbConfig
+	LogLevel string
 }
 
-func (m MysqlModule) Name() string {
+var _ gocfgmodulefx.GoCfgModule = cfgModule{}
+var _ gocfgmodulefx.GoCfgIndex = cfgModule{}
+
+type cfgModule struct {
+	name  string
+	index int
+}
+
+type Option func(*cfgModule)
+
+// WithIndex 设置优先级
+func WithIndex(index int) Option {
+	return func(s *cfgModule) {
+		s.index = index
+	}
+}
+
+// StarterModule 返回可注册到 gocfg-load-module/fx 的 mysql 模块适配器。
+func StarterModule(name string, opts ...Option) gocfgmodulefx.GoCfgModule {
+	c := &cfgModule{name: name}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+func (m cfgModule) Name() string {
 	return m.name
 }
 
-func (m MysqlModule) _load(id string, cfg map[string]any) {
-	if id == "" {
-		slog.Error("attribute id cannot be empty", "module", m.Name())
-		panic(fmt.Errorf("[%s] id empty", m.Name()))
+func (m cfgModule) Index() int {
+	return m.index
+}
+
+func (m cfgModule) Load(data any) []fx.Option {
+	slog.Info("Module Load Complete", "module", "mysql-starter(fx)")
+	return []fx.Option{
+		Module(buildModuleConfig(data)),
+	}
+}
+
+// Module 返回一个 fx.Option，按配置初始化并注册所有 mysql 数据库实例。
+// 每个实例以 `name:"mysql.<id>"` 的命名标签注册到 fx 容器。
+func Module(config ModuleConfig) fx.Option {
+	if config.LogLevel != "" {
+		goframeworkgormmysql.SetDbLogLevel(config.LogLevel)
 	}
 
-	db, err, provided := m.callLoad(id, cfg)
-	if err != nil {
-		slog.Error("load error", "module", m.Name(), "id", id, "err", err)
-		panic(err)
+	providers := make([]any, 0, len(config.DBs))
+	for _, dbCfg := range config.DBs {
+		cfg := dbCfg
+		providers = append(providers,
+			fx.Annotate(
+				func() (*gorm.DB, error) { return provideDB(cfg) },
+				fx.ResultTags(fmt.Sprintf(`name:"mysql.%s"`, cfg.ID)),
+			),
+		)
 	}
 
-	if provided {
-		slog.Info("loading module successfully", "module", m.Name(), "id", id)
-		return
+	return fx.Module("mysql-starter",
+		fx.Supply(config),
+		fx.Provide(providers...),
+	)
+}
+
+func buildModuleConfig(data any) ModuleConfig {
+	cfg := ModuleConfig{
+		DBs: make([]DbConfig, 0),
 	}
 
+	section := cast.ToStringMap(data)
+	if len(section) == 0 {
+		return cfg
+	}
+
+	for key, value := range section {
+		v := cast.ToStringMapString(value)
+		cfg.DBs = append(cfg.DBs, DbConfig{
+			ID:     key,
+			source: v,
+			DSN:    stringify(v["dsn"]),
+		})
+		if key == "log_level" || key == "log-level" || key == "logLevel" {
+			cfg.LogLevel = stringify(value)
+		}
+	}
+
+	return cfg
+}
+
+func stringify(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func provideDB(cfg DbConfig) (db *gorm.DB, err error) {
+	// recover 防止 goframework-gorm-mysql 在连接失败时的 nil pointer panic
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mysql[%s] panic during init: %v", cfg.ID, r)
+			db = nil
+		}
+	}()
+
+	if goframeworkgormmysql.HasMysqlInstance(cfg.ID) {
+		db = goframeworkgormmysql.GetMysqlDB(cfg.ID)
+		slog.Info("mysql db already initialized, reuse", "id", cfg.ID)
+		return db, nil
+	}
+
+	if cfg.DSN != "" {
+		if err = goframeworkgormmysql.AddMysqlInstanceWithDsn(cfg.ID, cfg.DSN); err != nil {
+			return nil, fmt.Errorf("mysql[%s] add instance with dsn: %w", cfg.ID, err)
+		}
+	} else {
+		if err = goframeworkgormmysql.AddMysqlInstance(cfg.ID, cfg.source); err != nil {
+			return nil, fmt.Errorf("mysql[%s] add instance: %w", cfg.ID, err)
+		}
+	}
+
+	db = goframeworkgormmysql.GetMysqlDB(cfg.ID)
 	if db == nil {
-		slog.Warn("db is nil", "module", m.Name(), "id", id)
-		return
+		return nil, fmt.Errorf("mysql[%s] db is nil after init", cfg.ID)
 	}
-
-	Provide(id, db)
-	slog.Info("loading module successfully", "module", m.Name(), "id", id)
-}
-
-func (m MysqlModule) Load(value any) {
-	if m.logLevel != "" {
-		goframeworkgormmysql.SetDbLogLevel(m.logLevel)
-	}
-
-	if value == nil {
-		return
-	}
-
-	items := toStringMap(value)
-	if items["id"] != nil {
-		id := toString(items["id"])
-		m._load(id, items)
-		return
-	}
-
-	for key, item := range items {
-		m._load(key, toStringMap(item))
-	}
-}
-
-func (m MysqlModule) Close() {
-}
-
-func (m MysqlModule) callLoad(id string, cfg map[string]any) (*gorm.DB, error, bool) {
-	cfgStr := toStringMapString(cfg)
-
-	switch f := m.load.(type) {
-	case DbLoaderR:
-		db, err := f(m.Name(), id, cfg)
-		return db, err, false
-	case func(moduleName string, itemID string, item map[string]any) (*gorm.DB, error):
-		db, err := f(m.Name(), id, cfg)
-		return db, err, false
-	case func(moduleName string, itemID string, item map[string]any) *gorm.DB:
-		db := f(m.Name(), id, cfg)
-		return db, nil, false
-	case func(itemID string, item map[string]any) (*gorm.DB, error):
-		db, err := f(id, cfg)
-		return db, err, false
-	case func(itemID string, item map[string]any) *gorm.DB:
-		db := f(id, cfg)
-		return db, nil, false
-	case func(item map[string]any) (*gorm.DB, error):
-		db, err := f(cfg)
-		return db, err, false
-	case func(item map[string]any) *gorm.DB:
-		db := f(cfg)
-		return db, nil, false
-	case DbLoader:
-		f(m.Name(), id, cfg)
-		return getProvided(id), nil, getProvided(id) != nil
-	case func(moduleName string, itemID string, item map[string]any):
-		f(m.Name(), id, cfg)
-		return getProvided(id), nil, getProvided(id) != nil
-	case func(itemID string, item map[string]any):
-		f(id, cfg)
-		return getProvided(id), nil, getProvided(id) != nil
-	case func(item map[string]any):
-		f(cfg)
-		return getProvided(id), nil, getProvided(id) != nil
-	case nil:
-		var err error
-		if cfgStr["dsn"] != "" {
-			err = goframeworkgormmysql.AddMysqlInstanceWithDsn(id, cfgStr["dsn"])
-		} else {
-			err = goframeworkgormmysql.AddMysqlInstance(id, cfgStr)
-		}
-		return nil, err, false
-	default:
-		return nil, fmt.Errorf("unsupported load callback type: %T", m.load), false
-	}
-}
-
-func getProvided(id string) *gorm.DB {
-	mu.RLock()
-	db := dbs[id]
-	mu.RUnlock()
-	return db
-}
-
-func toString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case fmt.Stringer:
-		return x.String()
-	default:
-		return fmt.Sprintf("%v", v)
-	}
-}
-
-func toStringMap(v any) map[string]any {
-	if v == nil {
-		return map[string]any{}
-	}
-	switch m := v.(type) {
-	case map[string]any:
-		return m
-	case map[any]any:
-		out := make(map[string]any, len(m))
-		for k, val := range m {
-			out[toString(k)] = val
-		}
-		return out
-	default:
-		return map[string]any{}
-	}
-}
-
-func toStringMapString(v any) map[string]string {
-	if v == nil {
-		return map[string]string{}
-	}
-	switch m := v.(type) {
-	case map[string]string:
-		return m
-	case map[string]any:
-		out := make(map[string]string, len(m))
-		for k, val := range m {
-			out[k] = toString(val)
-		}
-		return out
-	case map[any]any:
-		out := make(map[string]string, len(m))
-		for k, val := range m {
-			out[toString(k)] = toString(val)
-		}
-		return out
-	default:
-		return map[string]string{}
-	}
+	slog.Info("mysql db initialized", "id", cfg.ID)
+	return db, nil
 }

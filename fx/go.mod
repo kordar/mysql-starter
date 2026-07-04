@@ -1,11 +1,13 @@
-module github.com/kordar/starter/mysql/fx/v2.0.0
+module github.com/kordar/mysql-starter/fx/v2
 
-go 1.21
+go 1.25.0
 
 require (
+	github.com/kordar/gocfg-load-module/fx/v2 v2.0.0
 	github.com/kordar/goframework-gorm-mysql v1.1.1
-	github.com/spf13/cast v1.6.0
-	gorm.io/gorm v1.25.10
+	github.com/spf13/cast v1.10.0
+	go.uber.org/fx v1.24.0
+	gorm.io/gorm v1.31.1
 )
 
 require (
@@ -13,5 +15,10 @@ require (
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/jinzhu/now v1.1.5 // indirect
 	github.com/kordar/godb v0.1.1 // indirect
+	go.uber.org/dig v1.19.0 // indirect
+	go.uber.org/multierr v1.10.0 // indirect
+	go.uber.org/zap v1.26.0 // indirect
+	golang.org/x/sys v0.0.0-20220412211240-33da011f77ad // indirect
+	golang.org/x/text v0.20.0 // indirect
 	gorm.io/driver/mysql v1.5.7 // indirect
 )
